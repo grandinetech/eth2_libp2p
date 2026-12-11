@@ -15,8 +15,8 @@ pub trait EnrExt {
     /// The libp2p `PeerId` for the record.
     fn peer_id(&self) -> PeerId;
 
-    /// Returns a list of multiaddrs if the ENR has an `ip` and one of [`tcp`,`udp`,`quic`] key **or** an `ip6` and one of [`tcp6`,`udp6`,`quic6`].
-    /// The vector remains empty if these fields are not defined.
+    /// Returns the advertised TCP, UDP and QUIC addresses. IPv6 uses the shared TCP or UDP
+    /// port when the corresponding IPv6-specific field is absent (EIP-778).
     fn multiaddr(&self) -> Vec<Multiaddr>;
 
     /// Returns a list of multiaddrs with the `PeerId` prepended.
@@ -58,6 +58,19 @@ pub trait CombinedKeyExt {
     fn from_secp256k1(key: &secp256k1::Keypair) -> CombinedKey;
 }
 
+// EIP-778 uses the shared port only when the IPv6-specific key is absent.
+fn ipv6_tcp_port(enr: &Enr) -> Option<u16> {
+    enr.get_decodable(enr::TCP6_ENR_KEY)
+        .or_else(|| enr.get_decodable(enr::TCP_ENR_KEY))
+        .and_then(Result::ok)
+}
+
+fn ipv6_udp_port(enr: &Enr) -> Option<u16> {
+    enr.get_decodable(enr::UDP6_ENR_KEY)
+        .or_else(|| enr.get_decodable(enr::UDP_ENR_KEY))
+        .and_then(Result::ok)
+}
+
 impl EnrExt for Enr {
     /// The libp2p `PeerId` for the record.
     fn peer_id(&self) -> PeerId {
@@ -74,8 +87,6 @@ impl EnrExt for Enr {
         self.get_decodable(QUIC6_ENR_KEY).and_then(Result::ok)
     }
 
-    /// Returns a list of multiaddrs if the ENR has an `ip` and either a `tcp`, `quic` or `udp` key **or** an `ip6` and either a `tcp6` `quic6` or `udp6`.
-    /// The vector remains empty if these fields are not defined.
     fn multiaddr(&self) -> Vec<Multiaddr> {
         let mut multiaddrs: Vec<Multiaddr> = Vec::new();
         if let Some(ip) = self.ip4() {
@@ -98,7 +109,7 @@ impl EnrExt for Enr {
             }
         }
         if let Some(ip6) = self.ip6() {
-            if let Some(udp6) = self.udp6() {
+            if let Some(udp6) = ipv6_udp_port(self) {
                 let mut multiaddr: Multiaddr = ip6.into();
                 multiaddr.push(Protocol::Udp(udp6));
                 multiaddrs.push(multiaddr);
@@ -111,7 +122,7 @@ impl EnrExt for Enr {
                 multiaddrs.push(multiaddr);
             }
 
-            if let Some(tcp6) = self.tcp6() {
+            if let Some(tcp6) = ipv6_tcp_port(self) {
                 let mut multiaddr: Multiaddr = ip6.into();
                 multiaddr.push(Protocol::Tcp(tcp6));
                 multiaddrs.push(multiaddr);
@@ -120,10 +131,6 @@ impl EnrExt for Enr {
         multiaddrs
     }
 
-    /// Returns a list of multiaddrs if the ENR has an `ip` and either a `tcp` or `udp` key **or** an `ip6` and either a `tcp6` or `udp6`.
-    /// The vector remains empty if these fields are not defined.
-    ///
-    /// This also prepends the `PeerId` into each multiaddr with the `P2p` protocol.
     fn multiaddr_p2p(&self) -> Vec<Multiaddr> {
         let peer_id = self.peer_id();
         let mut multiaddrs: Vec<Multiaddr> = Vec::new();
@@ -143,14 +150,14 @@ impl EnrExt for Enr {
             }
         }
         if let Some(ip6) = self.ip6() {
-            if let Some(udp6) = self.udp6() {
+            if let Some(udp6) = ipv6_udp_port(self) {
                 let mut multiaddr: Multiaddr = ip6.into();
                 multiaddr.push(Protocol::Udp(udp6));
                 multiaddr.push(Protocol::P2p(peer_id));
                 multiaddrs.push(multiaddr);
             }
 
-            if let Some(tcp6) = self.tcp6() {
+            if let Some(tcp6) = ipv6_tcp_port(self) {
                 let mut multiaddr: Multiaddr = ip6.into();
                 multiaddr.push(Protocol::Tcp(tcp6));
                 multiaddr.push(Protocol::P2p(peer_id));
@@ -160,10 +167,6 @@ impl EnrExt for Enr {
         multiaddrs
     }
 
-    /// Returns a list of multiaddrs if the ENR has an `ip` and a `tcp` key **or** an `ip6` and a `tcp6`.
-    /// The vector remains empty if these fields are not defined.
-    ///
-    /// This also prepends the `PeerId` into each multiaddr with the `P2p` protocol.
     fn multiaddr_p2p_tcp(&self) -> Vec<Multiaddr> {
         let peer_id = self.peer_id();
         let mut multiaddrs: Vec<Multiaddr> = Vec::new();
@@ -176,7 +179,7 @@ impl EnrExt for Enr {
             }
         }
         if let Some(ip6) = self.ip6() {
-            if let Some(tcp6) = self.tcp6() {
+            if let Some(tcp6) = ipv6_tcp_port(self) {
                 let mut multiaddr: Multiaddr = ip6.into();
                 multiaddr.push(Protocol::Tcp(tcp6));
                 multiaddr.push(Protocol::P2p(peer_id));
@@ -186,10 +189,6 @@ impl EnrExt for Enr {
         multiaddrs
     }
 
-    /// Returns a list of multiaddrs if the ENR has an `ip` and a `udp` key **or** an `ip6` and a `udp6`.
-    /// The vector remains empty if these fields are not defined.
-    ///
-    /// This also prepends the `PeerId` into each multiaddr with the `P2p` protocol.
     fn multiaddr_p2p_udp(&self) -> Vec<Multiaddr> {
         let peer_id = self.peer_id();
         let mut multiaddrs: Vec<Multiaddr> = Vec::new();
@@ -202,7 +201,7 @@ impl EnrExt for Enr {
             }
         }
         if let Some(ip6) = self.ip6() {
-            if let Some(udp6) = self.udp6() {
+            if let Some(udp6) = ipv6_udp_port(self) {
                 let mut multiaddr: Multiaddr = ip6.into();
                 multiaddr.push(Protocol::Udp(udp6));
                 multiaddr.push(Protocol::P2p(peer_id));
@@ -236,8 +235,6 @@ impl EnrExt for Enr {
         multiaddrs
     }
 
-    /// Returns a list of multiaddrs if the ENR has an `ip` and a non-zero `tcp` key **or** an
-    /// `ip6` and a non-zero `tcp6`.
     fn dialable_multiaddrs_tcp(&self) -> Vec<Multiaddr> {
         let mut multiaddrs: Vec<Multiaddr> = Vec::new();
         if let Some(ip) = self.ip4() {
@@ -248,7 +245,7 @@ impl EnrExt for Enr {
             }
         }
         if let Some(ip6) = self.ip6() {
-            if let Some(tcp6) = self.tcp6().filter(|port| *port != 0) {
+            if let Some(tcp6) = ipv6_tcp_port(self).filter(|port| *port != 0) {
                 let mut multiaddr: Multiaddr = ip6.into();
                 multiaddr.push(Protocol::Tcp(tcp6));
                 multiaddrs.push(multiaddr);
@@ -392,6 +389,87 @@ mod tests {
         let node_id = peer_id_to_node_id(&peer_id).unwrap();
 
         assert_eq!(enr.node_id(), node_id);
+    }
+
+    #[test]
+    fn shared_ports_produce_the_same_ipv6_multiaddrs_as_explicit_ports() {
+        let key = CombinedKey::generate_secp256k1();
+        for dual_stack in [false, true] {
+            let mut builder = Enr::builder();
+            builder
+                .ip6(std::net::Ipv6Addr::LOCALHOST)
+                .tcp4(30303)
+                .udp4(30304);
+            if dual_stack {
+                builder.ip4(std::net::Ipv4Addr::LOCALHOST);
+            }
+            let shared = builder.build(&key).unwrap();
+            let mut explicit = shared.clone();
+            explicit.set_tcp6(30303, &key).unwrap();
+            explicit.set_udp6(30304, &key).unwrap();
+            assert_eq!(shared.multiaddr(), explicit.multiaddr());
+            assert_eq!(shared.multiaddr_p2p(), explicit.multiaddr_p2p());
+            assert_eq!(shared.multiaddr_p2p_tcp(), explicit.multiaddr_p2p_tcp());
+            assert_eq!(shared.multiaddr_p2p_udp(), explicit.multiaddr_p2p_udp());
+            assert_eq!(
+                shared.dialable_multiaddrs_tcp(),
+                explicit.dialable_multiaddrs_tcp()
+            );
+            assert!(
+                shared
+                    .multiaddr()
+                    .contains(&"/ip6/::1/tcp/30303".parse().unwrap())
+            );
+            assert!(
+                shared
+                    .multiaddr()
+                    .contains(&"/ip6/::1/udp/30304".parse().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_ipv6_port_overrides_only_its_transport() {
+        let key = CombinedKey::generate_secp256k1();
+        let enr = Enr::builder()
+            .ip6(std::net::Ipv6Addr::LOCALHOST)
+            .tcp4(30303)
+            .udp4(30304)
+            .tcp6(0)
+            .add_value(QUIC_ENR_KEY, &9000_u16)
+            .build(&key)
+            .unwrap();
+        assert_eq!(
+            enr.multiaddr(),
+            vec![
+                "/ip6/::1/udp/30304".parse::<Multiaddr>().unwrap(),
+                "/ip6/::1/tcp/0".parse().unwrap(),
+            ]
+        );
+        assert!(enr.dialable_multiaddrs_tcp().is_empty());
+        assert!(enr.dialable_multiaddrs_quic().is_empty());
+
+        let mut builder = Enr::builder();
+        builder
+            .ip6(std::net::Ipv6Addr::LOCALHOST)
+            .tcp4(30303)
+            .udp4(30304);
+        let enr = builder.udp6(9000).build(&key).unwrap();
+        assert_eq!(
+            enr.multiaddr(),
+            vec![
+                "/ip6/::1/udp/9000".parse::<Multiaddr>().unwrap(),
+                "/ip6/::1/tcp/30303".parse().unwrap(),
+            ]
+        );
+        let enr = builder
+            .add_value(enr::UDP6_ENR_KEY, &65536_u32)
+            .build(&key)
+            .unwrap();
+        assert_eq!(
+            enr.multiaddr(),
+            vec!["/ip6/::1/tcp/30303".parse::<Multiaddr>().unwrap()]
+        );
     }
 
     #[test]
