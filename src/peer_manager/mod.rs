@@ -52,10 +52,6 @@ const HEARTBEAT_INTERVAL: u64 = 30;
 /// The minimum amount of time we allow peers to reconnect to us after a disconnect when we are
 /// saturated with peers. This effectively looks like a swarm BAN for this amount of time.
 pub const PEER_RECONNECTION_TIMEOUT: Duration = Duration::from_secs(600);
-/// This is used in the pruning logic. We avoid pruning peers on sync-committees if doing so would
-/// lower our peer count below this number. Instead we favour a non-uniform distribution of subnet
-/// peers.
-pub const MIN_SYNC_COMMITTEE_PEERS: u64 = 2;
 /// Avoid pruning sampling peers if subnet peer count is below this number.
 pub const MIN_SAMPLING_COLUMN_SUBNET_PEERS: u64 = 2;
 /// A fraction of `PeerManager::target_peers` that we allow to connect to us in excess of
@@ -1141,8 +1137,8 @@ impl PeerManager {
     /// Protection criteria:
     /// - Outbound peers: don't prune if it would drop below target outbound peer count
     /// - Data column sampling: ≤ MIN_SAMPLING_COLUMN_SUBNET_PEERS (2) peers per subnet
-    /// - Sync committees: ≤ MIN_SYNC_COMMITTEE_PEERS (2) peers per committee
-    /// - Attestation subnets: protect peers on the scarcest attestation subnets
+    /// - Sync committees: ≤ `target_subnet_peers` (3) peers per committee
+    /// - Attestation subnets: ≤ `target_subnet_peers` (3) peers per subnet, or the scarcest subnets
     ///
     /// Returns true if the peer should be protected (not pruned).
     fn should_protect_peer(
@@ -1180,13 +1176,17 @@ impl PeerManager {
             return true;
         }
 
+        // Keep `target_subnet_peers` on every sync committee and attestation subnet,
+        // whether or not our validators need them.
+        let min_subnet_peers = self.network_globals.target_subnet_peers;
+
         // Check sync committee protection
         let should_protect_sync = candidate_info.sync_committees.iter().any(|sync_committee| {
             let count = peer_subnet_info
                 .values()
                 .filter(|p| p.sync_committees.contains(sync_committee))
                 .count();
-            count <= MIN_SYNC_COMMITTEE_PEERS as usize
+            count <= min_subnet_peers
         });
 
         if should_protect_sync {
@@ -1201,6 +1201,16 @@ impl PeerManager {
                 *acc.entry(subnet).or_insert(0) += 1;
                 acc
             });
+
+        let should_protect_attestation = candidate_info.attestation_subnets.iter().any(|subnet| {
+            attestation_subnet_counts
+                .get(subnet)
+                .is_some_and(|&count| count <= min_subnet_peers)
+        });
+
+        if should_protect_attestation {
+            return true;
+        }
 
         if let Some(&least_dense_size) = attestation_subnet_counts.values().min() {
             let is_on_least_dense = candidate_info
@@ -1283,16 +1293,9 @@ impl PeerManager {
     ///   long-lived subnets.
     /// - When pruning peers based on subnet count. If multiple peers can be chosen, choose a peer
     ///   that is not subscribed to a long-lived sync committee subnet.
-    /// - When pruning peers based on subnet count, do not prune a peer that would lower us below the
-    ///   MIN_SYNC_COMMITTEE_PEERS peer count. To keep it simple, we favour a minimum number of sync-committee-peers over
-    ///   uniformity subnet peers. NOTE: We could apply more sophisticated logic, but the code is
-    ///   simpler and easier to maintain if we take this approach. If we are pruning subnet peers
-    ///   below the MIN_SYNC_COMMITTEE_PEERS and maintaining the sync committee peers, this should be
-    ///   fine as subnet peers are more likely to be found than sync-committee-peers. Also, we're
-    ///   in a bit of trouble anyway if we have so few peers on subnets. The
-    ///   MIN_SYNC_COMMITTEE_PEERS
-    ///   number should be set low as an absolute lower bound to maintain peers on the sync
-    ///   committees.
+    /// - When pruning peers based on subnet count, do not prune a peer that would lower any sync
+    ///   committee or attestation subnet below `target_subnet_peers`, whether or not our
+    ///   validators need the subnet. We favour this minimum over uniformity of subnet peers.
     /// - Do not prune trusted peers. NOTE: This means if a user has more trusted peers than the
     ///   excess peer limit, all of the following logic is subverted as we will not prune any peers.
     ///   Also, the more trusted peers a user has, the less room Lighthouse has to efficiently manage
@@ -1303,7 +1306,8 @@ impl PeerManager {
     /// 2. Remove peers that are not subscribed to a subnet (they have less value)
     /// 3. Remove peers that we have many on any particular subnet, with some exceptions
     ///    - Don't remove peers needed for data column sampling (≥ MIN_SAMPLING_COLUMN_SUBNET_PEERS)
-    ///    - Don't remove peers needed for sync committees (>=MIN_SYNC_COMMITTEE_PEERS)
+    ///    - Don't remove peers needed for sync committees (≥ `target_subnet_peers`)
+    ///    - Don't remove peers needed for attestation subnets (≥ `target_subnet_peers`)
     ///    - Don't remove peers from the lowest density attestation subnets
     /// 4. Randomly remove peers if all the above are satisfied until we reach `target_peers`, or
     ///    until we can't prune any more peers due to the above constraints.
@@ -2969,7 +2973,7 @@ mod tests {
         *peer_manager.network_globals.sampling_subnets.write() = HashSet::new();
 
         // Create 12 peers:
-        // * 4 on custody subnet 0, all on sync committee 0 subnet as well (should only prune up to 2 peers)
+        // * 4 on custody subnet 0, all on sync committee 0 subnet as well (should only prune 1 peer)
         // * 3 on subnet 1
         // * 2 on subnet 2
         // * 3 scattered.
@@ -3031,15 +3035,92 @@ mod tests {
             .cloned()
             .collect();
 
-        // only 2 peers should be pruned from the 4 peers in subnet 0.
+        // Only 1 peer should be pruned from the 4 peers in subnet 0.
         let remaining_sync_peers = connected_peers
             .iter()
             .filter(|peer| peers[0..4].contains(peer))
             .count();
         assert_eq!(
-            remaining_sync_peers, 2,
-            "Sync committee protection should preserve exactly MIN_SYNC_COMMITTEE_PEERS (2)"
+            remaining_sync_peers, peer_manager.network_globals.target_subnet_peers,
+            "Sync committee protection should preserve exactly `target_subnet_peers` (3)"
         );
+    }
+
+    /// Test that pruning keeps `target_subnet_peers` (3) on attestation subnets that are not the
+    /// least dense.
+    ///
+    /// Create 12 peers:
+    /// * 4 on custody subnet 0 and attnet 0 (1 can be pruned)
+    /// * 3 on custody subnet 1 and attnet 1 (none can be pruned)
+    /// * 2 on custody subnet 2 and attnet 2 (least dense, none can be pruned)
+    /// * 3 scattered on custody subnets without attnets (all can be pruned)
+    ///
+    /// Target is 6, but only 4 peers can be pruned.
+    #[tokio::test]
+    async fn test_peer_manager_prune_keeps_target_attestation_subnet_peers() {
+        let target = 6;
+        let mut peer_manager = build_peer_manager(target).await;
+        // Override sampling subnets to prevent sampling peer protection from interfering.
+        *peer_manager.network_globals.sampling_subnets.write() = HashSet::new();
+
+        let mut peers = Vec::new();
+        for i in 0..12 {
+            let peer = PeerId::random();
+            peer_manager.inject_connect_ingoing(&peer, "/ip4/0.0.0.0".parse().unwrap(), None);
+
+            let (custody_subnet, attnet) = match i {
+                ..4 => (0, Some(0)),
+                4..7 => (1, Some(1)),
+                7..9 => (2, Some(2)),
+                _ => (i - 6, None),
+            };
+
+            let mut attnets = crate::types::EnrAttestationBitfield::default();
+            if let Some(attnet) = attnet {
+                attnets.set(attnet, true);
+            }
+
+            {
+                let mut peers_db = peer_manager.network_globals.peers.write();
+                let peer_info = peers_db.peer_info_mut(&peer).unwrap();
+                peer_info.set_custody_subnets(HashSet::from([custody_subnet as u64]));
+                peer_info.update_sync_status(empty_synced_status());
+                peer_info.set_meta_data(MetaData::V3(MetaDataV3 {
+                    seq_number: 0,
+                    attnets,
+                    syncnets: Default::default(),
+                    custody_group_count: 0,
+                }));
+
+                for subnet in peer_info.long_lived_subnets() {
+                    peers_db.add_subscription(&peer, subnet, false);
+                }
+            }
+
+            peers.push(peer);
+        }
+
+        peer_manager.heartbeat();
+
+        let connected_peers: HashSet<PeerId> = peer_manager
+            .network_globals
+            .peers
+            .read()
+            .connected_or_dialing_peers()
+            .cloned()
+            .collect();
+
+        let remaining = |range: core::ops::Range<usize>| {
+            peers[range]
+                .iter()
+                .filter(|peer| connected_peers.contains(peer))
+                .count()
+        };
+
+        assert_eq!(remaining(0..4), 3);
+        assert_eq!(remaining(4..7), 3);
+        assert_eq!(remaining(7..9), 2);
+        assert_eq!(remaining(9..12), 0);
     }
 
     // Test properties PeerManager should have using randomly generated input.
